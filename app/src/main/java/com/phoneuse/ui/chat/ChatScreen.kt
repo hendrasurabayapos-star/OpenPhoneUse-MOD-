@@ -1,6 +1,5 @@
 package com.phoneuse.ui.chat
 
-import com.phoneuse.i18n.tr
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -62,9 +61,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.phoneuse.agent.ActionRecorder
 import com.phoneuse.app.ChatCard
-import com.phoneuse.chat.Attachment
 import com.phoneuse.chat.MessageRole
 import com.phoneuse.files.AttachmentStore
+import com.phoneuse.i18n.tr
 import com.phoneuse.phone.NotificationStore
 import com.phoneuse.proactive.ProactiveSystem
 import com.phoneuse.service.PhoneUseAccessibilityService
@@ -282,4 +281,335 @@ fun ChatScreen(
                         Toast.makeText(
                             context,
                             "Aktifkan layanan Aksesibilitas OpenPhoneUse dulu di Pengaturan HP.",
-                            Toast.LENGTH_LONG
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    } else {
+                        ActionRecorder.startRecording(context)
+                        Toast.makeText(
+                            context,
+                            "Merekam! Keluar aplikasi, praktikkan langkahnya, lalu kembali & tekan ⏹️.",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                },
+                onMenu = onMenu,
+                onModelChip = onModelChip,
+                onNewChat = {
+                    tts.stop()
+                    awaitingReply = false
+                    vm.newChat()
+                },
+            )
+        }
+
+        if (isRecording) {
+            RecordingBanner(
+                stepCount = recordedSteps,
+                onSave = { showSaveDialog = true },
+                onCancel = {
+                    ActionRecorder.cancelRecording()
+                    Toast.makeText(context, "Rekaman dibatalkan", Toast.LENGTH_SHORT).show()
+                },
+            )
+        }
+
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (home) {
+                val notifications = remember { NotificationStore.get(context) }
+                val notificationVersion by notifications.changes.collectAsState()
+                val tilesLoaded = remember { booleanArrayOf(false) }
+                val tiles by produceState(emptyList<TodayTile>(), notificationVersion) {
+                    if (tilesLoaded[0]) kotlinx.coroutines.delay(TILES_DEBOUNCE_MS)
+                    tilesLoaded[0] = true
+                    value = try {
+                        val now = ZonedDateTime.now()
+                        TodaySummary.build(now, TodayLoader.load(context, now))
+                    } catch (e: Exception) {
+                        emptyList()
+                    }
+                }
+                val proactive = remember { ProactiveSystem.get(context) }
+                val nudgeLog by proactive.log.entries.collectAsState()
+                HomeContent(
+                    latest = conversations.firstOrNull(),
+                    onQuickAction = { qa ->
+                        onInput(TextFieldValue(qa.prompt, TextRange(qa.prompt.length)))
+                        focusRequest++
+                    },
+                    onContinue = { vm.select(it) },
+                    modifier = Modifier.fillMaxSize(),
+                    tiles = tiles,
+                    tileActions = TodayTileActions(
+                        onParcel = {
+                            onInput(TextFieldValue(TodaySummary.PARCEL_PROMPT, TextRange(TodaySummary.PARCEL_PROMPT.length)))
+                            focusRequest++
+                        },
+                        onDigest = onOpenDigest,
+                        onEvent = { item ->
+                            if (!vm.startCardPrompt(tr("Show my ${item.time} event today as a card", "오늘 ${item.time} 일정 카드로 보여줘"))) {
+                                Toast.makeText(context, tr("You can do that when the current task finishes", "지금 작업이 끝나면 할 수 있어요"), Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                    ),
+                    nudgeLog = nudgeLog,
+                    onNudgeAction = { sent, action -> runNudgeAction(context, sent.dedupeKey, action) { vm.startCardPrompt(it) } },
+                    onNudgeClose = { proactive.ignored(it.dedupeKey) },
+                )
+            } else {
+                MessageList(
+                    if (progress) FoldLayoutPolicy.latestExchange(messages) else messages,
+                    live, streaming, liveSteps, listState, Modifier.fillMaxSize(),
+                    liveSearches = liveSearches,
+                    memoryIds = memoryIds,
+                    onForgetMemory = onForgetMemory,
+                    memoryTexts = memoryTexts,
+                    onRestoreMemory = onRestoreMemory,
+                    onOpenMemory = onOpenMemory,
+                    paneCardKey = if (layout == ChatPaneLayout.BESIDE_RESULT) FoldLayoutPolicy.resultCard(messages)?.key else null,
+                    onCardPrompt = { text ->
+                        if (!vm.sendCardPrompt(text)) Toast.makeText(context, tr("You can do that when the current task finishes", "지금 작업이 끝나면 할 수 있어요"), Toast.LENGTH_SHORT).show()
+                    },
+                )
+            }
+        }
+
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars).only(WindowInsetsSides.Bottom))
+                .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            AnimatedVisibility(
+                visible = card != null,
+                enter = fadeIn() + slideInVertically { it / 3 },
+                exit = fadeOut() + slideOutVertically { it / 3 },
+            ) {
+                var shown by remember { mutableStateOf<ChatCard?>(null) }
+                card?.let { shown = it }
+                shown?.let { ChatCardView(it, onAnswer = { id, text -> vm.answer(id, text) }) }
+            }
+            if (running && !runningHere) {
+                OtherRunBanner(asking = anyCard != null && card == null, onShow = { active?.let { vm.select(it) } })
+            }
+            if (pending.isNotEmpty() || attach.busy()) {
+                PendingAttachments(
+                    pending,
+                    busy = attach.busy(),
+                    onRemove = { a ->
+                        vm.detach(a)
+                        scope.launch { store.discard(listOf(a)) }
+                    },
+                )
+            }
+            AnimatedVisibility(
+                visible = attachOpen,
+                enter = fadeIn() + slideInVertically { it / 3 },
+                exit = fadeOut() + slideOutVertically { it / 3 },
+            ) {
+                AttachSheet(attach)
+            }
+            Composer(
+                conversationId = current,
+                value = input,
+                onValueChange = onInput,
+                onAppendSpeech = { spoken ->
+                    tts.stop()
+                    onAppendSpeech(spoken)
+                },
+                placeholder = when {
+                    card is ChatCard.Confirm -> tr("Say here if you want it different", "다르게 하려면 여기에 말해요")
+                    card is ChatCard.Ask -> tr("You can type another answer", "다른 답을 써도 돼요")
+                    progress && runningHere -> tr("Instruct differently", "다르게 지시")
+                    runningHere -> tr("You can instruct while I work", "작업 중에도 지시할 수 있어요")
+                    attachOpen || pending.isNotEmpty() -> tr("Ask with the photo", "사진과 함께 물어보기")
+                    home -> tr("Ask me anything", "무엇이든 말해 주세요")
+                    else -> tr("Message or task", "메시지 또는 할 일")
+                },
+                running = runningHere,
+                showMic = card !is ChatCard.Confirm,
+                onSend = { submit() },
+                onStop = {
+                    tts.stop()
+                    vm.stop()
+                },
+                focusRequester = focus,
+                attachOpen = attachOpen,
+                onAttach = { attachOpen = !attachOpen },
+                hasAttachments = pending.isNotEmpty(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun RecordingBanner(
+    stepCount: Int,
+    onSave: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val c = pu
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(c.dangerSoft)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            "🔴 Merekam ($stepCount langkah)",
+            Modifier.weight(1f),
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = c.danger,
+        )
+        Text(
+            "Batal",
+            Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(role = Role.Button, onClick = onCancel)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            fontSize = 13.sp,
+            color = c.textSub,
+        )
+        Text(
+            "Simpan",
+            Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(role = Role.Button, onClick = onSave)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = c.danger,
+        )
+    }
+}
+
+@Composable
+private fun TopBar(
+    model: String,
+    fast: Boolean,
+    showMenuButton: Boolean,
+    ttsEnabled: Boolean,
+    onToggleTts: () -> Unit,
+    isRecording: Boolean,
+    onToggleRecord: () -> Unit,
+    onMenu: () -> Unit,
+    onModelChip: () -> Unit,
+    onNewChat: () -> Unit,
+) {
+    val c = pu
+    Row(
+        Modifier.fillMaxWidth().height(56.dp).padding(start = 6.dp, end = 6.dp, top = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (showMenuButton) IconBtn(PuIcons.Menu, tr("Conversations", "대화 목록"), onMenu) else Spacer(Modifier.width(44.dp))
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+            Row(
+                Modifier
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(17.dp))
+                    .clickable(role = Role.Button, onClick = onModelChip)
+                    .semantics { contentDescription = tr("Model: ${modelDisplayName(model)}${if (fast) ", fast mode" else ""}. Change", "모델: ${modelDisplayName(model)}${if (fast) ", 빠른 모드" else ""}. 바꾸기") }
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    modelChipName(model),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = c.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (fast) FastTag()
+                Icon(PuIcons.ChevronDown, null, tint = c.textSub, modifier = Modifier.size(14.dp))
+            }
+        }
+        Box(
+            Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .clickable(role = Role.Button, onClick = onToggleRecord),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(if (isRecording) "⏹️" else "🔴", fontSize = 16.sp)
+        }
+        Box(
+            Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .clickable(role = Role.Button, onClick = onToggleTts),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(if (ttsEnabled) "🔊" else "🔇", fontSize = 18.sp)
+        }
+        IconBtn(PuIcons.Plus, tr("New chat", "새 대화"), onNewChat)
+    }
+}
+
+@Composable
+private fun ProgressHeader(onStop: () -> Unit) {
+    val c = pu
+    Row(
+        Modifier.fillMaxWidth().height(56.dp).padding(start = 18.dp, end = 12.dp, top = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        AgentDot()
+        Spacer(Modifier.width(10.dp))
+        Text(tr("Operating another app", "다른 앱 조작 중"), Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.text, maxLines = 1)
+        Row(
+            Modifier
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(c.dangerSoft)
+                .clickable(role = Role.Button, onClickLabel = tr("Stop task", "작업 중단"), onClick = onStop)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(Modifier.size(10.dp).clip(RoundedCornerShape(2.dp)).background(c.danger))
+            Text(tr("Stop", "중단"), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.danger)
+        }
+    }
+}
+
+@Composable
+private fun OtherRunBanner(asking: Boolean, onShow: () -> Unit) {
+    val c = pu
+    val shape = RoundedCornerShape(14.dp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(c.liveBg)
+            .clickable(role = Role.Button, onClick = onShow)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        AgentDot()
+        Spacer(Modifier.width(10.dp))
+        Text(
+            if (asking) tr("A question is waiting in another chat", "다른 대화에서 답을 기다리고 있어요") else tr("Working in another chat", "다른 대화에서 작업 중이에요"),
+            Modifier.weight(1f),
+            fontSize = 13.5.sp,
+            color = c.liveText,
+        )
+        Text(tr("View", "보기"), fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = c.liveText)
+    }
+}
+
+private suspend fun revealNewestStart(state: LazyListState) {
+    val info = state.layoutInfo
+    val item = info.visibleItemsInfo.firstOrNull { it.index == 0 } ?: return
+    val viewport = info.viewportSize.height - info.beforeContentPadding - info.afterContentPadding
+    if (viewport <= 0 || item.size <= viewport) return
+    state.scrollToItem(0, item.size - viewport)
+}
+
+private const val TILES_DEBOUNCE_MS = 2_000L
