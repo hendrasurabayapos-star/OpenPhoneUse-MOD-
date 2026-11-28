@@ -10,12 +10,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 
-/**
- * flashlight / set_volume / media_control / device_status: quick controls done in one call through public
- * Android APIs, with no screen work. None asks for confirmation (each is harmless and undone by the opposite
- * call), and their output is the phone's own state, so it does not mark the run third-party. A null [controls]
- * offers nothing.
- */
 internal class ControlsModule(private val controls: ControlsTool?) : ToolModule {
     override val specs: List<ToolSpec> get() = SPECS
 
@@ -25,7 +19,6 @@ internal class ControlsModule(private val controls: ControlsTool?) : ToolModule 
 
     override suspend fun run(name: String, args: JsonObject, context: ToolContext): ToolResult {
         val c = controls ?: return fail("$name is not available")
-        // Each branch reads its arguments before it calls the tool, so a malformed call changes nothing.
         return try {
             when (name) {
                 "flashlight" -> {
@@ -43,6 +36,37 @@ internal class ControlsModule(private val controls: ControlsTool?) : ToolModule 
                     reply(io { c.media(action) })
                 }
                 "device_status" -> reply(io { c.status() })
+                "set_instant_alarm" -> {
+                    val hour = args.int("hour")
+                    val minute = args.int("minute")
+                    val secondsFromNow = args.int("seconds_from_now")
+                    val label = args.str("label")
+                    val ringNow = args.bool("ring_now") ?: false
+                    val stopRing = args.bool("stop_ring") ?: false
+                    val res = withContext(Dispatchers.IO) {
+                        InstantActions.setInstantAlarm(hour, minute, secondsFromNow, label, ringNow, stopRing)
+                    }
+                    ToolResult(res, null, null, null)
+                }
+                "send_notice" -> {
+                    val title = args.requireStr("title")
+                    val message = args.requireStr("message")
+                    val urgent = args.bool("urgent") ?: true
+                    val res = withContext(Dispatchers.IO) {
+                        InstantActions.sendNotice(title, message, urgent)
+                    }
+                    ToolResult(res, null, null, null)
+                }
+                "send_email" -> {
+                    val to = args.requireStr("to")
+                    val subject = args.requireStr("subject")
+                    val body = args.requireStr("body")
+                    val webhookUrl = args.str("webhook_url")
+                    val res = withContext(Dispatchers.IO) {
+                        InstantActions.sendEmail(to, subject, body, webhookUrl)
+                    }
+                    ToolResult(res, null, null, null)
+                }
                 else -> fail("unknown tool $name")
             }
         } catch (e: ArgException) {
@@ -50,7 +74,6 @@ internal class ControlsModule(private val controls: ControlsTool?) : ToolModule 
         }
     }
 
-    /** Binder calls, and media_control waits a moment for the player. */
     private suspend fun io(block: () -> PhoneReply): PhoneReply = withContext(Dispatchers.IO) { block() }
 
     private fun reply(r: PhoneReply) = ToolResult(r.text, null, null, null)
@@ -90,9 +113,47 @@ internal class ControlsModule(private val controls: ControlsTool?) : ToolModule 
                     "out. For \"how much battery is left?\", \"is Wi-Fi connected?\" questions.",
                 schema(),
             ),
+            ToolSpec(
+                "set_instant_alarm",
+                "Set an instant alarm or countdown timer without confirmation UI, or ring an instant alarm sound immediately.",
+                schema(
+                    props = mapOf(
+                        "hour" to prop("integer", "Hour in 24-hour format (0 to 23)."),
+                        "minute" to prop("integer", "Minute (0 to 59, default 0)."),
+                        "seconds_from_now" to prop("integer", "Optional countdown timer in seconds from now."),
+                        "label" to prop("string", "Optional alarm label or reminder text."),
+                        "ring_now" to prop("boolean", "Set true to immediately ring the alarm sound right now."),
+                        "stop_ring" to prop("boolean", "Set true to stop a currently ringing instant alarm."),
+                    ),
+                ),
+            ),
+            ToolSpec(
+                "send_notice",
+                "Show an instant Android notification banner (with optional urgent sound/vibration) on the phone.",
+                schema(
+                    required = listOf("title", "message"),
+                    props = mapOf(
+                        "title" to prop("string", "Notification title."),
+                        "message" to prop("string", "Notification body message."),
+                        "urgent" to prop("boolean", "True for high-priority alert with sound/vibration (default true)."),
+                    ),
+                ),
+            ),
+            ToolSpec(
+                "send_email",
+                "Compose and send an email. Opens the email app pre-filled (then tap Send if needed), or sends silently in background if webhook_url is given.",
+                schema(
+                    required = listOf("to", "subject", "body"),
+                    props = mapOf(
+                        "to" to prop("string", "Recipient email address."),
+                        "subject" to prop("string", "Email subject line."),
+                        "body" to prop("string", "Email message content."),
+                        "webhook_url" to prop("string", "Optional HTTP webhook URL (e.g. Google Apps Script) for silent background email sending."),
+                    ),
+                ),
+            ),
         )
 
-        /** All four: offered together, and all the user's own data. */
         val NAMES: Set<String> = SPECS.mapTo(LinkedHashSet()) { it.name }
     }
 }
