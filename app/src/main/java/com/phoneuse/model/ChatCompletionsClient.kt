@@ -1,5 +1,6 @@
 package com.phoneuse.model
 
+import com.phoneuse.app.FreeModelRouter
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -45,6 +46,8 @@ class ChatCompletionsClient(
     data class Endpoint(val baseUrl: String, val unauthorizedMessage: String)
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val cleanBaseUrl = FreeModelRouter.normalizeBaseUrl(endpoint.baseUrl)
+    private val cleanApiKey = FreeModelRouter.sanitizeApiKey(apiKey)
 
     /** Which response each call came from, so a turn's calls go back as one assistant message. */
     private val callTurn = ConcurrentHashMap<String, Int>()
@@ -56,22 +59,65 @@ class ChatCompletionsClient(
         tools: List<ToolSpec>,
         onTextDelta: (String) -> Unit,
     ): ModelTurn {
-        var effort = options.effort.takeIf { effortKey() !in noEffort }
+        val useRouter = options.model == FreeModelRouter.AUTO_FREE_ID || FreeModelRouter.isFreeModelId(options.model)
+        if (!useRouter) {
+            return nextWithModel(options.model, instructions, input, tools, onTextDelta)
+        }
+
+        // Auto-detect model gratis dari endpoint aktif jika cache masih kosong atau pindah provider
+        if (FreeModelRouter.cachedFreeModels.isEmpty() || lastDetectedBaseUrl != cleanBaseUrl) {
+            val detected = FreeModelRouter.detectModels(cleanBaseUrl, cleanApiKey, freeOnly = true)
+            if (detected.isSuccess) {
+                lastDetectedBaseUrl = cleanBaseUrl
+            }
+        }
+
+        return FreeModelRouter.executeWithAutoSwitch(
+            selectedModel = options.model,
+            fallbackPool = FreeModelRouter.cachedFreeModels,
+        ) { activeModel ->
+            try {
+                nextWithModel(activeModel, instructions, input, tools, onTextDelta)
+            } catch (e: ModelException) {
+                val isSwitchable = FreeModelRouter.isQuotaError(httpCode = e.status, message = e.message) ||
+                    (options.model == FreeModelRouter.AUTO_FREE_ID && e.status == 404)
+                if (isSwitchable) {
+                    throw ModelException(e.status, "HTTP ${e.status ?: ""} quota/rate limit: ${e.message}")
+                }
+                throw e
+            }
+        }
+    }
+
+    private suspend fun nextWithModel(
+        modelId: String,
+        instructions: String,
+        input: List<InputItem>,
+        tools: List<ToolSpec>,
+        onTextDelta: (String) -> Unit,
+    ): ModelTurn {
+        var effort = options.effort.takeIf { effortKey(modelId) !in noEffort }
         while (true) {
             try {
-                return send(body(instructions, input, tools, effort), onTextDelta)
+                return send(body(instructions, input, tools, effort, modelId), onTextDelta)
             } catch (e: ModelException) {
                 // Some models take no reasoning_effort: drop it for the rest of the session and try again.
                 if (e.status != 400 || effort == null || !rejectsEffort(e.message)) throw e
-                noEffort += effortKey()
+                noEffort += effortKey(modelId)
                 effort = null
             }
         }
     }
 
-    internal fun body(instructions: String, input: List<InputItem>, tools: List<ToolSpec>, effort: String?): String =
+    internal fun body(
+        instructions: String,
+        input: List<InputItem>,
+        tools: List<ToolSpec>,
+        effort: String?,
+        modelId: String = options.model,
+    ): String =
         buildJsonObject {
-            put("model", options.model)
+            put("model", modelId)
             put("messages", messages(instructions, input))
             if (tools.isNotEmpty()) put("tools", buildJsonArray { tools.forEach { add(it.toJson()) } })
             put("stream", true)
@@ -158,7 +204,7 @@ class ChatCompletionsClient(
         })
     }
 
-    private fun effortKey() = endpoint.baseUrl + "|" + options.model
+    private fun effortKey(modelId: String = options.model) = cleanBaseUrl + "|" + modelId
 
     private fun rejectsEffort(message: String?): Boolean =
         message != null && (message.contains("reasoning_effort", ignoreCase = true) ||
@@ -166,8 +212,8 @@ class ChatCompletionsClient(
 
     private suspend fun send(body: String, onTextDelta: (String) -> Unit): ModelTurn {
         val request = Request.Builder()
-            .url(endpoint.baseUrl + "chat/completions")
-            .apply { if (apiKey.isNotBlank()) header("Authorization", "Bearer $apiKey") }
+            .url(cleanBaseUrl + "chat/completions")
+            .apply { if (cleanApiKey.isNotBlank()) header("Authorization", "Bearer $cleanApiKey") }
             .post(body.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         try {
@@ -321,32 +367,18 @@ class ChatCompletionsClient(
     companion object {
         private val JSON_MEDIA_TYPE = "application/json".toMediaType()
         private const val ERROR_BODY_LIMIT = 500
+        private val lenientJson = Json { ignoreUnknownKeys = true }
 
         /** baseUrl|model pairs that rejected reasoning_effort; it is not sent to them again this session. */
         private val noEffort: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+        @Volatile
+        private var lastDetectedBaseUrl: String? = null
+
         /** The ids a [Endpoint] lists at `GET models`, "models/" prefix removed. Blocking. */
         fun listModels(endpoint: Endpoint, apiKey: String, http: OkHttpClient): List<String> {
+            val cleanBase = FreeModelRouter.normalizeBaseUrl(endpoint.baseUrl)
+            val cleanKey = FreeModelRouter.sanitizeApiKey(apiKey)
             val request = Request.Builder()
-                .url(endpoint.baseUrl + "models")
-                .apply { if (apiKey.isNotBlank()) header("Authorization", "Bearer $apiKey") }
-                .get()
-                .build()
-            try {
-                http.newCall(request).execute().use { response ->
-                    val body = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) {
-                        if (response.code == 401 || response.code == 403) throw ModelException(response.code, endpoint.unauthorizedMessage)
-                        throw ModelException(response.code, body.take(ERROR_BODY_LIMIT))
-                    }
-                    val data = Json.parseToJsonElement(body).jsonObject["data"] as? JsonArray ?: return emptyList()
-                    return data.mapNotNull { (it as? JsonObject)?.get("id") as? JsonPrimitive }
-                        .mapNotNull { it.contentOrNull?.removePrefix("models/")?.takeIf(String::isNotBlank) }
-                        .distinct()
-                }
-            } catch (e: IOException) {
-                throw ModelException(null, "Network error: ${e.message}", failure = ModelFailure.NETWORK)
-            }
-        }
-    }
-}
+                .url(cleanBase + "models")
+                .
