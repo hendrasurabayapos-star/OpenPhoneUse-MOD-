@@ -47,6 +47,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.phoneuse.app.FreeModelRouter
 import com.phoneuse.app.MODEL_PRESETS
 import com.phoneuse.app.ReasoningEffort
 import com.phoneuse.app.SettingsStore
@@ -66,11 +67,6 @@ val EFFORT_OPTIONS get() = listOf(ReasoningEffort.LOW to tr("Low", "낮음"), Re
 val FAST_MODE_LABEL get() = tr("Fast mode", "빠른 모드")
 val REASONING_EFFORT_LABEL get() = tr("Reasoning effort", "추론 강도")
 
-/**
- * What the model list offers for the chosen provider: [presets] first, then the ids its own models endpoint
- * [listed] for the user's key ([listError] when that failed), whether fast mode applies, and whether requests use
- * the signed-in ChatGPT plan ([planUsage]).
- */
 data class ModelChoices(
     val presets: List<String> = MODEL_PRESETS,
     val listed: List<String> = emptyList(),
@@ -78,11 +74,9 @@ data class ModelChoices(
     val fastSupported: Boolean = true,
     val listError: String? = null,
     val planUsage: Boolean = false,
-    /** Whether "자동" (follow the newest of the default's family) applies; an OpenAI-compatible server has no default. */
     val autoSupported: Boolean = true,
 )
 
-/** The ModelSheet board: model presets + custom id, fast mode, reasoning effort. Changes apply at once. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ModelSheet(
@@ -126,11 +120,64 @@ fun ModelSettingsContent(
 ) {
     val c = pu
     val context = LocalContext.current
-    val known = (choices.presets + choices.listed).distinct()
+    val known = (choices.presets + choices.listed + FreeModelRouter.cachedFreeModels).distinct()
     var custom by remember { mutableStateOf(false) }
-    var customText by remember { mutableStateOf(if (model in known) "" else model) }
+    var customText by remember { mutableStateOf(if (model in known || model == FreeModelRouter.AUTO_FREE_ID) "" else model) }
+    var freeOnly by remember { mutableStateOf(false) }
+
     Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(tr("Model", "모델"), Modifier.padding(start = 4.dp, bottom = 6.dp), fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.text)
+
+        // Sakelar khusus filter FREE model
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(c.accentSoft.copy(alpha = 0.45f))
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Khusus FREE Model", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = c.text)
+                Text("Saring hanya model gratis (:free / free)", fontSize = 12.sp, color = c.textSub)
+            }
+            PuSwitch(freeOnly, { freeOnly = it }, "Khusus FREE Model", width = 52.dp, height = 32.dp)
+        }
+
+        // Opsi Mode Free Auto-Switch Router
+        val isAutoFree = model == FreeModelRouter.AUTO_FREE_ID && !(onAuto != null && auto)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 60.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (isAutoFree) c.accentSoft else Color.Transparent)
+                .selectable(selected = isAutoFree, role = Role.RadioButton) {
+                    onModel(FreeModelRouter.AUTO_FREE_ID)
+                    custom = false
+                }
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            PuRadio(isAutoFree)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "Free Auto-Switch Router",
+                    fontSize = 15.sp,
+                    fontWeight = if (isAutoFree) FontWeight.SemiBold else FontWeight.Medium,
+                    color = c.text,
+                    maxLines = 1,
+                )
+                Text(
+                    "Otomatis pindah ke model gratis lain jika kuota habis",
+                    fontSize = 12.sp,
+                    color = c.textSub,
+                    maxLines = 2,
+                )
+            }
+        }
+
         if (choices.planUsage) {
             Text(
                 tr("Using ChatGPT plan · Manage usage", "ChatGPT 요금제 사용 중 · 사용량 관리"),
@@ -145,7 +192,7 @@ fun ModelSettingsContent(
                 textDecoration = TextDecoration.Underline,
             )
         }
-        // "자동": follows the newest of the default's family; any row below pins that model, today's newest too.
+
         if (onAuto != null) {
             Row(
                 Modifier
@@ -171,8 +218,19 @@ fun ModelSettingsContent(
                 }
             }
         }
-        // A blank model (an OpenAI-compatible server before one is picked) is no row of its own.
-        val options = if (model in known || model.isBlank()) known else known + model
+
+        val allOptions = if (model in known || model.isBlank() || model == FreeModelRouter.AUTO_FREE_ID) known else known + model
+        val options = if (freeOnly) allOptions.filter { FreeModelRouter.isFreeModelId(it) } else allOptions
+
+        if (freeOnly && options.isEmpty()) {
+            Text(
+                "Belum ada model bertanda free di daftar provider ini. Pilih Free Auto-Switch Router di atas atau ketik manual.",
+                Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                fontSize = 12.5.sp,
+                color = c.textSub,
+            )
+        }
+
         for (id in options) {
             val on = id == model && !(onAuto != null && auto)
             Row(
@@ -195,7 +253,19 @@ fun ModelSettingsContent(
                     color = c.text,
                     maxLines = 1,
                 )
-                if (onAuto == null && id == choices.defaultModel) {
+                if (FreeModelRouter.isFreeModelId(id)) {
+                    Text(
+                        "FREE",
+                        Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(c.surface)
+                            .border(1.dp, c.accentBorder, RoundedCornerShape(6.dp))
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = c.accentText,
+                    )
+                } else if (onAuto == null && id == choices.defaultModel) {
                     Text(
                         tr("Default", "기본"),
                         Modifier
@@ -210,6 +280,7 @@ fun ModelSettingsContent(
                 }
             }
         }
+
         if (!custom) {
             Row(
                 Modifier
@@ -268,7 +339,6 @@ fun ModelSettingsContent(
 
         Box(Modifier.padding(horizontal = 4.dp, vertical = 10.dp).fillMaxWidth().height(1.dp).background(c.lineSoft))
 
-        // Fast mode is OpenAI's priority tier; other providers have none.
         if (choices.fastSupported) Row(
             Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
