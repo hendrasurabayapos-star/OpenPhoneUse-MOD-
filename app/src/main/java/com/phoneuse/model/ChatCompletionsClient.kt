@@ -375,10 +375,31 @@ class ChatCompletionsClient(
         @Volatile
         private var lastDetectedBaseUrl: String? = null
 
-        /** The ids a [Endpoint] lists at `GET models`, "models/" prefix removed. Blocking. */
+       /** The ids a [Endpoint] lists at `GET models`, "models/" prefix removed. Blocking. */
         fun listModels(endpoint: Endpoint, apiKey: String, http: OkHttpClient): List<String> {
             val cleanBase = FreeModelRouter.normalizeBaseUrl(endpoint.baseUrl)
             val cleanKey = FreeModelRouter.sanitizeApiKey(apiKey)
             val request = Request.Builder()
                 .url(cleanBase + "models")
-                .
+                .apply { if (cleanKey.isNotBlank()) header("Authorization", "Bearer $cleanKey") }
+                .get()
+                .build()
+            return try {
+                http.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        if (response.code == 401 || response.code == 403) throw ModelException(response.code, endpoint.unauthorizedMessage)
+                        throw ModelException(response.code, body.take(ERROR_BODY_LIMIT))
+                    }
+                    val root = lenientJson.parseToJsonElement(body)
+                    val data = (root as? JsonObject)?.get("data") as? JsonArray
+                        ?: (root as? JsonArray)
+                        ?: return@use emptyList<String>()
+                    data.mapNotNull { (it as? JsonObject)?.get("id") as? JsonPrimitive }
+                        .mapNotNull { it.contentOrNull?.removePrefix("models/")?.takeIf(String::isNotBlank) }
+                        .distinct()
+                }
+            } catch (e: IOException) {
+                throw ModelException(null, "Network error: ${e.message}", failure = ModelFailure.NETWORK)
+            }
+        }
