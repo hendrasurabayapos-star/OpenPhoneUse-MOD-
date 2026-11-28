@@ -64,7 +64,6 @@ class ChatCompletionsClient(
             return nextWithModel(options.model, instructions, input, tools, onTextDelta)
         }
 
-        // Auto-detect model gratis dari endpoint aktif jika cache masih kosong atau pindah provider
         if (FreeModelRouter.cachedFreeModels.isEmpty() || lastDetectedBaseUrl != cleanBaseUrl) {
             val detected = FreeModelRouter.detectModels(cleanBaseUrl, cleanApiKey, freeOnly = true)
             if (detected.isSuccess) {
@@ -375,7 +374,7 @@ class ChatCompletionsClient(
         @Volatile
         private var lastDetectedBaseUrl: String? = null
 
-       /** The ids a [Endpoint] lists at `GET models`, "models/" prefix removed. Blocking. */
+        /** The ids a [Endpoint] lists at `GET models`, "models/" prefix removed. Blocking. */
         fun listModels(endpoint: Endpoint, apiKey: String, http: OkHttpClient): List<String> {
             val cleanBase = FreeModelRouter.normalizeBaseUrl(endpoint.baseUrl)
             val cleanKey = FreeModelRouter.sanitizeApiKey(apiKey)
@@ -403,3 +402,5 @@ class ChatCompletionsClient(
                 throw ModelException(null, "Network error: ${e.message}", failure = ModelFailure.NETWORK)
             }
         }
+    }
+}
