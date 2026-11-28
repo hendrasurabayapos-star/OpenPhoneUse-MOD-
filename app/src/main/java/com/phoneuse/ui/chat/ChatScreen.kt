@@ -28,9 +28,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -41,6 +45,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,26 +60,26 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.runtime.withFrameNanos
-import com.phoneuse.chat.MessageRole
-import com.phoneuse.voice.TtsHelper
-import kotlinx.coroutines.launch
-import java.time.ZonedDateTime
+import com.phoneuse.agent.ActionRecorder
 import com.phoneuse.app.ChatCard
 import com.phoneuse.chat.Attachment
+import com.phoneuse.chat.MessageRole
 import com.phoneuse.files.AttachmentStore
 import com.phoneuse.phone.NotificationStore
 import com.phoneuse.proactive.ProactiveSystem
+import com.phoneuse.service.PhoneUseAccessibilityService
 import com.phoneuse.today.TodayLoader
 import com.phoneuse.today.TodaySummary
 import com.phoneuse.today.TodayTile
+import com.phoneuse.ui.fold.FoldLayoutPolicy
 import com.phoneuse.ui.home.runNudgeAction
 import com.phoneuse.ui.theme.FastTag
 import com.phoneuse.ui.theme.IconBtn
 import com.phoneuse.ui.theme.PuIcons
 import com.phoneuse.ui.theme.pu
-import com.phoneuse.ui.fold.FoldLayoutPolicy
+import com.phoneuse.voice.TtsHelper
+import kotlinx.coroutines.launch
+import java.time.ZonedDateTime
 
 /** Where the chat pane sits in the fold layouts (FoldLayoutPolicy). */
 enum class ChatPaneLayout {
@@ -87,11 +92,6 @@ enum class ChatPaneLayout {
     PROGRESS,
 }
 
-/**
-- The chat screen: top bar (☰, model chip, 새 대화), the home screen or the conversation,
-- a question card when the agent asks, and the composer. Lays itself out above the keyboard.
-- The composer draft ([input]) is owned by the caller so it survives moving between layouts (fold/unfold).
- */
 @Composable
 fun ChatScreen(
     vm: ChatViewModel,
@@ -112,9 +112,7 @@ fun ChatScreen(
     onRestoreMemory: (com.phoneuse.chat.ForgottenMemory) -> Unit = {},
     onOpenMemory: () -> Unit = {},
     layout: ChatPaneLayout = ChatPaneLayout.NORMAL,
-    /** Board Digest, from the home notification tile. */
     onOpenDigest: () -> Unit = {},
-    /** Scroll position and attach sheet; held by the caller so they survive flex mode, where no chat is drawn. */
     paneState: ChatPaneState = remember { ChatPaneState() },
 ) {
     val c = pu
@@ -127,7 +125,6 @@ fun ChatScreen(
     val streaming by vm.streamingText.collectAsState()
     val liveSteps by vm.liveSteps.collectAsState()
     val liveSearches by vm.liveSearches.collectAsState()
-    // Only the card of the run shown here; another chat's question shows as the banner below.
     val card by vm.cardHere.collectAsState()
     val anyCard by vm.card.collectAsState()
     val pending by vm.pending.collectAsState()
@@ -141,6 +138,13 @@ fun ChatScreen(
     LaunchedEffect(focusRequest) {
         if (focusRequest > 0) runCatching { focus.requestFocus() }
     }
+
+    // Record & Replay (Perekam Langkah Layar)
+    val isRecording by ActionRecorder.isRecording.collectAsState()
+    val recordedSteps by ActionRecorder.stepCount.collectAsState()
+    val serviceConnected by PhoneUseAccessibilityService.connected.collectAsState()
+    var showSaveDialog by remember { mutableStateOf(false) }
+    var workflowName by remember { mutableStateOf("") }
 
     // Text-to-Speech (suara balasan AI otomatis)
     val tts = remember { TtsHelper(context) }
@@ -171,14 +175,10 @@ fun ChatScreen(
 
     val home = current == null && messages.isEmpty()
     val listState = paneState.listState(current)
-    // Newest content is item 0 of the reversed list. The list keeps its position by item key, so a new
-    // message would land below the screen: follow new messages and the start/end of a live answer.
-    // Only for a change: coming back from flex mode keeps the position the user scrolled to.
     val followKey = Triple(current, messages.lastOrNull()?.id, live)
     val reveal = paneState.reveal
     LaunchedEffect(followKey, reveal) {
         if (paneState.follow.shouldFollow(followKey) && !home) listState.animateScrollToItem(0)
-        // Opened from a result notification: once that conversation's answer is here, show it from its start.
         val newest = messages.lastOrNull()
         if (reveal != null && reveal == current && !live && newest?.conversationId == reveal && newest.role == MessageRole.ASSISTANT) {
             paneState.reveal = null
@@ -204,6 +204,58 @@ fun ChatScreen(
         }
     }
 
+    if (showSaveDialog) {
+        AlertDialog(
+            onDismissRequest = { showSaveDialog = false },
+            title = { Text("Simpan Rekaman Alur") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Tercatat $recordedSteps langkah. Beri nama agar AI bisa mengulanginya saat diminta.",
+                        fontSize = 13.5.sp,
+                    )
+                    OutlinedTextField(
+                        value = workflowName,
+                        onValueChange = { workflowName = it },
+                        singleLine = true,
+                        placeholder = { Text("Contoh: Kirim Laporan") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val saved = ActionRecorder.stopAndSave(context, workflowName)
+                        showSaveDialog = false
+                        val label = workflowName.trim().ifEmpty { "Workflow" }
+                        workflowName = ""
+                        val msg = if (saved > 0) {
+                            "Tersimpan: $label ($saved langkah)"
+                        } else {
+                            "Tidak ada langkah yang terekam."
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    },
+                ) {
+                    Text("Simpan")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        ActionRecorder.cancelRecording()
+                        showSaveDialog = false
+                        workflowName = ""
+                        Toast.makeText(context, "Rekaman dibatalkan", Toast.LENGTH_SHORT).show()
+                    },
+                ) {
+                    Text("Batal")
+                }
+            },
+        )
+    }
+
     val progress = layout == ChatPaneLayout.PROGRESS
     Column(modifier.fillMaxSize().background(c.bg)) {
         if (progress) {
@@ -222,270 +274,12 @@ fun ChatScreen(
                     tts.isEnabled = ttsEnabled
                     if (!ttsEnabled) tts.stop()
                 },
-                onMenu = onMenu,
-                onModelChip = onModelChip,
-                onNewChat = {
-                    tts.stop()
-                    awaitingReply = false
-                    vm.newChat()
-                },
-            )
-        }
-
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            if (home) {
-                val notifications = remember { NotificationStore.get(context) }
-                val notificationVersion by notifications.changes.collectAsState()
-                // Board Main "오늘 챙길 것": read again whenever a notification arrives or the home is shown.
-                // A burst of notifications reads once: each arrival restarts this, and only the first read is
-                // immediate (the loader queries SMS, the calendar and the notification store).
-                val tilesLoaded = remember { booleanArrayOf(false) }
-                val tiles by produceState(emptyList<TodayTile>(), notificationVersion) {
-                    if (tilesLoaded[0]) kotlinx.coroutines.delay(TILES_DEBOUNCE_MS)
-                    tilesLoaded[0] = true
-                    value = try {
-                        val now = ZonedDateTime.now()
-                        TodaySummary.build(now, TodayLoader.load(context, now))
-                    } catch (e: Exception) {
-                        emptyList()
-                    }
-                }
-                val proactive = remember { ProactiveSystem.get(context) }
-                val nudgeLog by proactive.log.entries.collectAsState()
-                HomeContent(
-                    latest = conversations.firstOrNull(),
-                    onQuickAction = { qa ->
-                        onInput(TextFieldValue(qa.prompt, TextRange(qa.prompt.length)))
-                        focusRequest++
-                    },
-                    onContinue = { vm.select(it) },
-                    modifier = Modifier.fillMaxSize(),
-                    tiles = tiles,
-                    tileActions = TodayTileActions(
-                        onParcel = {
-                            onInput(TextFieldValue(TodaySummary.PARCEL_PROMPT, TextRange(TodaySummary.PARCEL_PROMPT.length)))
-                            focusRequest++
-                        },
-                        onDigest = onOpenDigest,
-                        // The event by its time only (its title may come from someone else's invitation).
-                        onEvent = { item ->
-                            if (!vm.startCardPrompt(tr("Show my ${item.time} event today as a card", "오늘 ${item.time} 일정 카드로 보여줘"))) {
-                                Toast.makeText(context, tr("You can do that when the current task finishes", "지금 작업이 끝나면 할 수 있어요"), Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                    ),
-                    nudgeLog = nudgeLog,
-                    onNudgeAction = { sent, action -> runNudgeAction(context, sent.dedupeKey, action) { vm.startCardPrompt(it) } },
-                    onNudgeClose = { proactive.ignored(it.dedupeKey) },
-                )
-            } else {
-                MessageList(
-                    if (progress) FoldLayoutPolicy.latestExchange(messages) else messages,
-                    live, streaming, liveSteps, listState, Modifier.fillMaxSize(),
-                    liveSearches = liveSearches,
-                    memoryIds = memoryIds,
-                    onForgetMemory = onForgetMemory,
-                    memoryTexts = memoryTexts,
-                    onRestoreMemory = onRestoreMemory,
-                    onOpenMemory = onOpenMemory,
-                    paneCardKey = if (layout == ChatPaneLayout.BESIDE_RESULT) FoldLayoutPolicy.resultCard(messages)?.key else null,
-                    // A card button that needs the agent sends its text as the next message here.
-                    onCardPrompt = { text ->
-                        if (!vm.sendCardPrompt(text)) Toast.makeText(context, tr("You can do that when the current task finishes", "지금 작업이 끝나면 할 수 있어요"), Toast.LENGTH_SHORT).show()
-                    },
-                )
-            }
-        }
-
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars).only(WindowInsetsSides.Bottom))
-                .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            AnimatedVisibility(
-                visible = card != null,
-                enter = fadeIn() + slideInVertically { it / 3 },
-                exit = fadeOut() + slideOutVertically { it / 3 },
-            ) {
-                // Keep showing the last card while it animates out.
-                var shown by remember { mutableStateOf<ChatCard?>(null) }
-                card?.let { shown = it }
-                shown?.let { ChatCardView(it, onAnswer = { id, text -> vm.answer(id, text) }) }
-            }
-            if (running && !runningHere) {
-                OtherRunBanner(asking = anyCard != null && card == null, onShow = { active?.let { vm.select(it) } })
-            }
-            if (pending.isNotEmpty() || attach.busy()) {
-                PendingAttachments(
-                    pending,
-                    busy = attach.busy(),
-                    onRemove = { a ->
-                        vm.detach(a)
-                        scope.launch { store.discard(listOf(a)) }
-                    },
-                )
-            }
-            AnimatedVisibility(
-                visible = attachOpen,
-                enter = fadeIn() + slideInVertically { it / 3 },
-                exit = fadeOut() + slideOutVertically { it / 3 },
-            ) {
-                AttachSheet(attach)
-            }
-            Composer(
-                conversationId = current,
-                value = input,
-                onValueChange = onInput,
-                onAppendSpeech = { spoken ->
-                    tts.stop()
-                    onAppendSpeech(spoken)
-                },
-                placeholder = when {
-                    card is ChatCard.Confirm -> tr("Say here if you want it different", "다르게 하려면 여기에 말해요")
-                    card is ChatCard.Ask -> tr("You can type another answer", "다른 답을 써도 돼요")
-                    progress && runningHere -> tr("Instruct differently", "다르게 지시")
-                    runningHere -> tr("You can instruct while I work", "작업 중에도 지시할 수 있어요")
-                    attachOpen || pending.isNotEmpty() -> tr("Ask with the photo", "사진과 함께 물어보기")
-                    home -> tr("Ask me anything", "무엇이든 말해 주세요")
-                    else -> tr("Message or task", "메시지 또는 할 일")
-                },
-                // Stop and steering belong to the run shown here; another conversation's run has the banner.
-                running = runningHere,
-                showMic = card !is ChatCard.Confirm,
-                onSend = { submit() },
-                onStop = {
-                    tts.stop()
-                    vm.stop()
-                },
-                focusRequester = focus,
-                attachOpen = attachOpen,
-                onAttach = { attachOpen = !attachOpen },
-                hasAttachments = pending.isNotEmpty(),
-            )
-        }
-    }
-}
-
-@Composable
-private fun TopBar(
-    model: String,
-    fast: Boolean,
-    showMenuButton: Boolean,
-    ttsEnabled: Boolean,
-    onToggleTts: () -> Unit,
-    onMenu: () -> Unit,
-    onModelChip: () -> Unit,
-    onNewChat: () -> Unit,
-) {
-    val c = pu
-    Row(
-        Modifier.fillMaxWidth().height(56.dp).padding(start = 6.dp, end = 6.dp, top = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (showMenuButton) IconBtn(PuIcons.Menu, tr("Conversations", "대화 목록"), onMenu) else Spacer(Modifier.width(44.dp))
-        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-            Row(
-                Modifier
-                    .height(34.dp)
-                    .clip(RoundedCornerShape(17.dp))
-                    .clickable(role = Role.Button, onClick = onModelChip)
-                    .semantics { contentDescription = tr("Model: ${modelDisplayName(model)}${if (fast) ", fast mode" else ""}. Change", "모델: ${modelDisplayName(model)}${if (fast) ", 빠른 모드" else ""}. 바꾸기") }
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    modelChipName(model),
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = c.text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (fast) FastTag()
-                Icon(PuIcons.ChevronDown, null, tint = c.textSub, modifier = Modifier.size(14.dp))
-            }
-        }
-        Box(
-            Modifier
-                .size(40.dp)
-                .clip(RoundedCornerShape(20.dp))
-                .clickable(role = Role.Button, onClick = onToggleTts),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(if (ttsEnabled) "🔊" else "🔇", fontSize = 18.sp)
-        }
-        IconBtn(PuIcons.Plus, tr("New chat", "새 대화"), onNewChat)
-    }
-}
-
-/** Board UnfoldedSplit: "● 다른 앱 조작 중 [■ 중단]" in place of the top bar. */
-@Composable
-private fun ProgressHeader(onStop: () -> Unit) {
-    val c = pu
-    Row(
-        Modifier.fillMaxWidth().height(56.dp).padding(start = 18.dp, end = 12.dp, top = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        AgentDot()
-        Spacer(Modifier.width(10.dp))
-        Text(tr("Operating another app", "다른 앱 조작 중"), Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.text, maxLines = 1)
-        Row(
-            Modifier
-                .heightIn(min = 48.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(c.dangerSoft)
-                .clickable(role = Role.Button, onClickLabel = tr("Stop task", "작업 중단"), onClick = onStop)
-                .padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Box(Modifier.size(10.dp).clip(RoundedCornerShape(2.dp)).background(c.danger))
-            Text(tr("Stop", "중단"), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.danger)
-        }
-    }
-}
-
-/** Shown when the agent is working in a different conversation than the one on screen. */
-@Composable
-private fun OtherRunBanner(asking: Boolean, onShow: () -> Unit) {
-    val c = pu
-    val shape = RoundedCornerShape(14.dp)
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(c.liveBg)
-            .clickable(role = Role.Button, onClick = onShow)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        AgentDot()
-        Spacer(Modifier.width(10.dp))
-        Text(
-            if (asking) tr("A question is waiting in another chat", "다른 대화에서 답을 기다리고 있어요") else tr("Working in another chat", "다른 대화에서 작업 중이에요"),
-            Modifier.weight(1f),
-            fontSize = 13.5.sp,
-            color = c.liveText,
-        )
-        Text(tr("View", "보기"), fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = c.liveText)
-    }
-}
-
-/**
-- Scrolls the reversed message list so the newest item (index 0) shows from its top: an answer taller than the
-- list would otherwise show only its end. A short answer is left where it is.
- */
-private suspend fun revealNewestStart(state: LazyListState) {
-    val info = state.layoutInfo
-    val item = info.visibleItemsInfo.firstOrNull { it.index == 0 } ?: return
-    val viewport = info.viewportSize.height - info.beforeContentPadding - info.afterContentPadding
-    if (viewport <= 0 || item.size <= viewport) return
-    state.scrollToItem(0, item.size - viewport)
-}
-
-/** Notifications arriving within this of each other re-read the home tiles once. */
-private const val TILES_DEBOUNCE_MS = 2_000L
+                isRecording = isRecording,
+                onToggleRecord = {
+                    if (isRecording) {
+                        showSaveDialog = true
+                    } else if (!serviceConnected) {
+                        Toast.makeText(
+                            context,
+                            "Aktifkan layanan Aksesibilitas OpenPhoneUse dulu di Pengaturan HP.",
+                            Toast.LENGTH_LONG
