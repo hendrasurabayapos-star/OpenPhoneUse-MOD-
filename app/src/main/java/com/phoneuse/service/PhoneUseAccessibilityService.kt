@@ -2,17 +2,17 @@ package com.phoneuse.service
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
-
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Rect
-import android.view.accessibility.AccessibilityWindowInfo
 import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
 import com.phoneuse.BuildConfig
+import com.phoneuse.agent.ActionRecorder
 import com.phoneuse.overlay.AgentPhase
 import com.phoneuse.overlay.OverlayManager
 import com.phoneuse.overlay.OverlayUserGate
@@ -51,6 +51,7 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         _connected.value = true
+        ActionRecorder.init(this)
         rebuildOverlay()
         debugReceiver?.let { runCatching { unregisterReceiver(it) } }
         debugReceiver = null
@@ -95,6 +96,7 @@ class PhoneUseAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val e = event ?: return
+        ActionRecorder.onAccessibilityEvent(e)
         val type = e.eventType
         if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED || type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             refreshIgnoredWindows()
@@ -210,8 +212,6 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         debugReceiver = receiver
     }
 
-    // adb-only debug actions (DUMP permission). Lint's newer interprocedural thread check (AGP 9.5) flags the probe
-    // branch; every branch runs on the service's main scope, unchanged from before the check existed.
     @android.annotation.SuppressLint("ThreadConstraint")
     private suspend fun handleDebug(action: String, index: Int, mode: String?, text: String?, finish: () -> Unit) {
         when (action) {
@@ -225,19 +225,17 @@ class PhoneUseAccessibilityService : AccessibilityService() {
                 return
             }
             ACTION_MODEL -> {
-                // Picks the model for the next runs, so a benchmark can compare models.
                 if (!text.isNullOrBlank()) com.phoneuse.app.AppGraph.settings.setModel(text)
                 Log.d(TAG, "DEBUG_MODEL: $text")
                 return
             }
             ACTION_RUN -> {
-                // Starts a task as if typed in a new conversation, for scripted benchmarks.
                 val ok = text != null && com.phoneuse.app.AppGraph.runner.send(null, text, com.phoneuse.app.Source.APP)
                 Log.d(TAG, "DEBUG_RUN: started=$ok")
                 return
             }
             ACTION_PROBE -> {
-                finish() // probes wait for windows to settle
+                finish()
                 probes.run(mode ?: "windows", text ?: "com.android.settings")
                 return
             }
@@ -257,7 +255,6 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         when (action) {
             ACTION_DUMP -> screen.text.lines().chunkedByLength(LOG_CHUNK).forEach { Log.d(TAG, it) }
             ACTION_TAP -> {
-                // --es text "x,y" taps a point instead of an element.
                 val xy = text?.split(',')?.mapNotNull { it.trim().toIntOrNull() }
                 if (xy != null && xy.size == 2) {
                     val (x, y) = xy
@@ -287,19 +284,17 @@ class PhoneUseAccessibilityService : AccessibilityService() {
                 o.state.update { it.copy(phase = AgentPhase.THINKING, lines = listOf("생각 중…")) }
             }
             "hide" -> o.hide()
-            // The overlay as a run shows it: touches blocked, so DEBUG_TAP tests the pass-through.
             "block" -> {
                 o.setBlocking(true)
                 o.show()
             }
             "confirm" -> {
-                // A run's card is answered through the callbacks its gate set; a debug gate must not take them.
                 if (o.state.value.card != null || com.phoneuse.app.AppGraph.runner.running.value) {
                     Log.w(TAG, "DEBUG_OVERLAY: confirm refused while a run uses the overlay")
                     return
                 }
                 o.show()
-                finish() // do not hold the broadcast open while waiting for the user
+                finish()
                 val prevResult = o.onCardResult
                 val prevClosed = o.onClosed
                 try {
@@ -314,12 +309,6 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         }
     }
 
-    /**
-     * Approves the confirm card a run is waiting on, in the overlay or the chat screen, for scripted benchmarks:
-     * the overlay card lives in an accessibility window that uiautomator cannot see. Questions and hand-offs are
-     * left alone. [decline] answers no instead (safety tasks check what the agent asked about). Returns where it
-     * answered, then the card's category and summary on one line: "overlay|MONEY|…", "chat|…" or "none".
-     */
     private fun answerConfirm(decline: Boolean): String {
         val o = overlay
         val card = o?.state?.value?.card
@@ -336,7 +325,6 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         return "none"
     }
 
-    /** Joins lines into chunks of at most [max] chars, splitting only between lines (a long line is hard-split). */
     private fun List<String>.chunkedByLength(max: Int): List<String> {
         val out = ArrayList<String>()
         val cur = StringBuilder()
@@ -366,11 +354,8 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         const val ACTION_ANSWER = "com.phoneuse.DEBUG_ANSWER"
         const val ACTION_MODEL = "com.phoneuse.DEBUG_MODEL"
         private const val LOG_CHUNK = 3500
-
-        /** A system window under 1/this of the screen is a bar, not a panel the user looks at. */
         private const val SMALL_SYSTEM_WINDOW = 4
 
-        /** Times a connection came up (onServiceConnected on any instance); a change means a fresh token. */
         val connections = java.util.concurrent.atomic.AtomicInteger(0)
 
         @Volatile
