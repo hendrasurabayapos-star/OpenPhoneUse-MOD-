@@ -7,6 +7,7 @@
          install as a suspected phishing app ("악성 앱으로 의심"). The agent uses the Phone, Messages and Contacts apps
          through the screen instead, and phone.Declared leaves out the tools that would need them. -->
     <!-- In-app voice input (SpeechRecognizer without the system dialog). -->
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
