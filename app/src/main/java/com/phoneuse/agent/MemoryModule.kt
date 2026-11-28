@@ -19,14 +19,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
-/**
- * What a run may do with memory. [store] null = memory is off (no memory tools at all); [allowRemember] false
- * (settings "대화에서 자동으로 기억" off, or a card-button run) leaves out remember, [allowForget] false (a
- * card-button run) leaves out forget, and [search] null leaves out search_conversations. New memories record
- * [conversationId] and its title [origin]; search_conversations skips [conversationId], which the model has.
- * [offerRemember] / [offerForget] keep those tools in the tool list even when this run may not use them (a
- * card-button run), so the list, and with it the prompt cache, stays the same; calling them is refused.
- */
 class MemoryAccess(
     val store: MemoryStore?,
     val search: ConversationSearch?,
@@ -38,31 +30,20 @@ class MemoryAccess(
     val offerForget: Boolean = allowForget,
 )
 
-/**
- * remember / forget / recall / search_conversations.
- *
- * Once the run has taken in text the user did not write ([thirdPartySeen]: a screen, a web search, a file
- * listing, another tool's output, or an earlier run of this conversation), remember stores GUESS whatever the
- * model asks: a GUESS is never put into a prompt (or returned by recall) until the user confirms it on the memory
- * screen, so text planted on a page or in a message cannot become a standing instruction. For the same reason
- * forget then asks first.
- */
 internal class MemoryModule(
     private val access: MemoryAccess?,
-    /** Asks before forget once third-party text is in the run; null never asks. */
     private val gate: UserGate? = null,
-    /** True once text the user did not write is in the run (ToolExecutor.thirdPartySeen). */
     private val thirdParty: () -> Boolean = { false },
 ) : ToolModule {
     private val thirdPartySeen: Boolean get() = thirdParty()
 
     override val specs: List<ToolSpec> get() = SPECS
 
-    /** What comes back is the user's own fact (saved or removed), not third-party text. */
     override val userText: Set<String> get() = USER_TEXT
 
-    /** The memory tools this run may use. */
     val enabled: Set<String> = buildSet {
+        add("list_recorded_workflows")
+        add("get_recorded_workflow")
         val a = access ?: return@buildSet
         if (a.store != null) {
             if (a.allowRemember) add("remember")
@@ -72,7 +53,6 @@ internal class MemoryModule(
         if (a.search != null) add("search_conversations")
     }
 
-    /** The memory tools in this run's tool list: [enabled], plus remember/forget that are offered but refused. */
     override val offered: Set<String> = buildSet {
         addAll(enabled)
         val a = access ?: return@buildSet
@@ -84,6 +64,23 @@ internal class MemoryModule(
 
     override suspend fun run(name: String, args: JsonObject, context: ToolContext): ToolResult {
         if (name !in enabled) return fail("$name is not available")
+        when (name) {
+            "list_recorded_workflows" -> {
+                val list = ActionRecorder.listWorkflows()
+                return if (list.isEmpty()) {
+                    ok("Belum ada rekaman alur kerja yang tersimpan.")
+                } else {
+                    ok("Daftar rekaman alur kerja:\n" + list.joinToString("\n") { "- $it" })
+                }
+            }
+            "get_recorded_workflow" -> {
+                val wfName = args.str("name")?.trim().orEmpty()
+                if (wfName.isEmpty()) return fail("invalid arguments: name required")
+                val steps = ActionRecorder.getWorkflow(wfName)
+                    ?: return fail("Rekaman '$wfName' tidak ditemukan. Gunakan list_recorded_workflows terlebih dahulu.")
+                return ok(steps)
+            }
+        }
         val a = access ?: return fail("$name is not available")
         return try {
             when (name) {
@@ -92,7 +89,6 @@ internal class MemoryModule(
                     val id = args.long("id") ?: throw IllegalArgumentException("id required")
                     val store = a.store!!
                     val memory = store.get(id) ?: return fail("no memory [$id]")
-                    // Text on a page or in a message may ask to wipe memories: in a tainted run the user decides.
                     if (thirdPartySeen && gate != null && !gate.confirm(RiskCategory.DELETE, tr("Forget: ${memory.text.take(FORGET_PREVIEW_CHARS)}", "기억 지우기: ${memory.text.take(FORGET_PREVIEW_CHARS)}"))) {
                         return ToolResult("CANCELLED by user", null, null, null)
                     }
@@ -106,7 +102,6 @@ internal class MemoryModule(
                     )
                 }
                 "recall" -> {
-                    // Unconfirmed guesses stay out of the model's view, as in the prompt's memory block.
                     val found = a.store!!.search(args.str("query") ?: throw IllegalArgumentException("query required"), RECALL_LIMIT * 3)
                         .filter { it.confidence == Confidence.SURE }
                         .take(RECALL_LIMIT)
@@ -153,7 +148,6 @@ internal class MemoryModule(
                 due = args.str("due")?.trim()?.takeIf { it.isNotEmpty() }?.take(40),
             ),
         )
-        // Already stored: nothing new to undo, so no "기억했어요 … [취소]" line (취소 would delete the old memory).
         if (!result.created) return ok("OK: 이미 기억하고 있어요 [${result.id}]")
         val note = if (confidence == Confidence.GUESS) " 사용자가 확인하기 전까지는 '맞나요?'로 두고 답에 쓰지 않아요." else ""
         return ToolResult(
@@ -176,7 +170,7 @@ internal class MemoryModule(
         const val RECALL_LIMIT = 10
         const val SEARCH_LIMIT = 8
         private const val FORGET_PREVIEW_CHARS = 80
-        private val USER_TEXT = setOf("remember", "forget")
+        private val USER_TEXT = setOf("remember", "forget", "list_recorded_workflows", "get_recorded_workflow")
 
         val SPECS: List<ToolSpec> = listOf(
             ToolSpec(
@@ -209,6 +203,21 @@ internal class MemoryModule(
                 "search_conversations",
                 "Search earlier conversations with the user. Returns [{conversation_id, title, snippet, at}].",
                 schema(required = listOf("query"), props = mapOf("query" to prop("string", "Words to look for."))),
+            ),
+            ToolSpec(
+                "list_recorded_workflows",
+                "List all saved screen-recorded workflows (step-by-step automations demonstrated and recorded by the user).",
+                schema(required = emptyList(), props = emptyMap()),
+            ),
+            ToolSpec(
+                "get_recorded_workflow",
+                "Load the exact step-by-step actions of a saved screen-recorded workflow by name so you can follow and replay those steps.",
+                schema(
+                    required = listOf("name"),
+                    props = mapOf(
+                        "name" to prop("string", "The name of the saved workflow to load."),
+                    ),
+                ),
             ),
         )
     }
