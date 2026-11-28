@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -57,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.withFrameNanos
 import com.phoneuse.chat.MessageRole
+import com.phoneuse.voice.TtsHelper
 import kotlinx.coroutines.launch
 import java.time.ZonedDateTime
 import com.phoneuse.app.ChatCard
@@ -86,9 +88,9 @@ enum class ChatPaneLayout {
 }
 
 /**
- * The chat screen: top bar (☰, model chip, 새 대화), the home screen or the conversation,
- * a question card when the agent asks, and the composer. Lays itself out above the keyboard.
- * The composer draft ([input]) is owned by the caller so it survives moving between layouts (fold/unfold).
+- The chat screen: top bar (☰, model chip, 새 대화), the home screen or the conversation,
+- a question card when the agent asks, and the composer. Lays itself out above the keyboard.
+- The composer draft ([input]) is owned by the caller so it survives moving between layouts (fold/unfold).
  */
 @Composable
 fun ChatScreen(
@@ -140,6 +142,33 @@ fun ChatScreen(
         if (focusRequest > 0) runCatching { focus.requestFocus() }
     }
 
+    // Text-to-Speech (suara balasan AI otomatis)
+    val tts = remember { TtsHelper(context) }
+    var ttsEnabled by remember { mutableStateOf(true) }
+    var awaitingReply by remember { mutableStateOf(false) }
+    var lastSpokenId by remember { mutableStateOf<Long?>(null) }
+    DisposableEffect(tts) {
+        onDispose { tts.shutdown() }
+    }
+    LaunchedEffect(live, runningHere) {
+        if (live || runningHere) awaitingReply = true
+    }
+    LaunchedEffect(current, messages, live) {
+        val newest = messages.lastOrNull()
+        if (
+            !live &&
+            awaitingReply &&
+            newest != null &&
+            newest.conversationId == current &&
+            newest.role == MessageRole.ASSISTANT &&
+            newest.id != lastSpokenId
+        ) {
+            lastSpokenId = newest.id
+            awaitingReply = false
+            tts.speak(newest.text)
+        }
+    }
+
     val home = current == null && messages.isEmpty()
     val listState = paneState.listState(current)
     // Newest content is item 0 of the reversed list. The list keeps its position by item key, so a new
@@ -161,8 +190,10 @@ fun ChatScreen(
     fun submit() {
         val t = input.text
         if (t.isBlank() && pending.isEmpty()) return
+        tts.stop()
         when {
             vm.send(t) -> {
+                awaitingReply = true
                 onInput(TextFieldValue(""))
                 attachOpen = false
             }
@@ -176,9 +207,29 @@ fun ChatScreen(
     val progress = layout == ChatPaneLayout.PROGRESS
     Column(modifier.fillMaxSize().background(c.bg)) {
         if (progress) {
-            ProgressHeader(onStop = { vm.stop() })
+            ProgressHeader(onStop = {
+                tts.stop()
+                vm.stop()
+            })
         } else {
-            TopBar(model, fast, showMenuButton, onMenu, onModelChip, onNewChat = { vm.newChat() })
+            TopBar(
+                model = model,
+                fast = fast,
+                showMenuButton = showMenuButton,
+                ttsEnabled = ttsEnabled,
+                onToggleTts = {
+                    ttsEnabled = !ttsEnabled
+                    tts.isEnabled = ttsEnabled
+                    if (!ttsEnabled) tts.stop()
+                },
+                onMenu = onMenu,
+                onModelChip = onModelChip,
+                onNewChat = {
+                    tts.stop()
+                    awaitingReply = false
+                    vm.newChat()
+                },
+            )
         }
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -287,7 +338,10 @@ fun ChatScreen(
                 conversationId = current,
                 value = input,
                 onValueChange = onInput,
-                onAppendSpeech = onAppendSpeech,
+                onAppendSpeech = { spoken ->
+                    tts.stop()
+                    onAppendSpeech(spoken)
+                },
                 placeholder = when {
                     card is ChatCard.Confirm -> tr("Say here if you want it different", "다르게 하려면 여기에 말해요")
                     card is ChatCard.Ask -> tr("You can type another answer", "다른 답을 써도 돼요")
@@ -301,7 +355,10 @@ fun ChatScreen(
                 running = runningHere,
                 showMic = card !is ChatCard.Confirm,
                 onSend = { submit() },
-                onStop = { vm.stop() },
+                onStop = {
+                    tts.stop()
+                    vm.stop()
+                },
                 focusRequester = focus,
                 attachOpen = attachOpen,
                 onAttach = { attachOpen = !attachOpen },
@@ -316,6 +373,8 @@ private fun TopBar(
     model: String,
     fast: Boolean,
     showMenuButton: Boolean,
+    ttsEnabled: Boolean,
+    onToggleTts: () -> Unit,
     onMenu: () -> Unit,
     onModelChip: () -> Unit,
     onNewChat: () -> Unit,
@@ -349,6 +408,15 @@ private fun TopBar(
                 if (fast) FastTag()
                 Icon(PuIcons.ChevronDown, null, tint = c.textSub, modifier = Modifier.size(14.dp))
             }
+        }
+        Box(
+            Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .clickable(role = Role.Button, onClick = onToggleTts),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(if (ttsEnabled) "🔊" else "🔇", fontSize = 18.sp)
         }
         IconBtn(PuIcons.Plus, tr("New chat", "새 대화"), onNewChat)
     }
@@ -408,8 +476,8 @@ private fun OtherRunBanner(asking: Boolean, onShow: () -> Unit) {
 }
 
 /**
- * Scrolls the reversed message list so the newest item (index 0) shows from its top: an answer taller than the
- * list would otherwise show only its end. A short answer is left where it is.
+- Scrolls the reversed message list so the newest item (index 0) shows from its top: an answer taller than the
+- list would otherwise show only its end. A short answer is left where it is.
  */
 private suspend fun revealNewestStart(state: LazyListState) {
     val info = state.layoutInfo
